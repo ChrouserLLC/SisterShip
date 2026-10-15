@@ -9,7 +9,10 @@
 services:
   - type: web
     name: sistership
-    runtime: dotnet
+    # No `runtime:` key. Render's blueprint spec has no "dotnet" runtime value -
+    # specifying it fails validation with "services[0].runtime invalid runtime
+    # dotnet". .NET projects use Render's native detection, driven by the
+    # buildCommand and startCommand below.
     plan: starter          # Free spins down after 15 min idle
     region: oregon
 
