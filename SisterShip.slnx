@@ -1,0 +1,10 @@
+<Solution>
+  <Folder Name="/src/">
+    <Project Path="src/SisterShip.Client/SisterShip.Client.csproj" />
+    <Project Path="src/SisterShip.Server/SisterShip.Server.csproj" />
+    <Project Path="src/SisterShip.Shared/SisterShip.Shared.csproj" />
+  </Folder>
+  <Folder Name="/tests/">
+    <Project Path="tests/SisterShip.Tests/SisterShip.Tests.csproj" />
+  </Folder>
+</Solution>
