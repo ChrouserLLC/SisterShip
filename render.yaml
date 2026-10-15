@@ -1,0 +1,26 @@
+# Render blueprint for the SisterShip backend.
+#
+# Render's "Blueprint" service type reads this file from the repository root.
+# Without it, Blueprint cannot find a blueprint file - use a plain Web Service
+# instead, which auto-detects .NET and needs no config file.
+#
+# Docs: https://render.com/docs/blueprint-spec
+
+services:
+  - type: web
+    name: sistership
+    runtime: dotnet
+    plan: starter          # Free spins down after 15 min idle
+    region: oregon
+
+    buildCommand: dotnet publish src/SisterShip.Server/SisterShip.Server.csproj -c Release -o out
+    startCommand: ./out/SisterShip.Server
+
+    # SisterShip does not serve "/", so the default health check would fail and
+    # Render would roll the deploy back. /api/v1/health is the real endpoint.
+    healthCheckPath: /api/v1/health
+
+    envVars:
+      - key: ASPNETCORE_ENVIRONMENT
+        value: Production
+      # Kestrel now binds 0.0.0.0 and honours PORT, so no URL override is needed.
