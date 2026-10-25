@@ -39,7 +39,26 @@ builder.WebHost.ConfigureKestrel(options =>
 var metaOptions = builder.Configuration.GetSection("Meta").Get<MetaOptions>() ?? new MetaOptions();
 builder.Services.AddSingleton(metaOptions);
 
-builder.Services.AddSingleton<IStore, IStore>();
+// Optional snapshot file so players, restrictions and config survive restarts.
+// On Render, attach a persistent disk and set Storage__Path=/var/data/sistership.json.
+var storagePath = builder.Configuration["Storage:Path"];
+var store = new IStore(storagePath);
+builder.Services.AddSingleton(store);
+
+var playFabOptions = builder.Configuration.GetSection("PlayFab").Get<PlayFabOptions>() ?? new PlayFabOptions();
+builder.Services.AddSingleton(playFabOptions);
+builder.Services.AddHttpClient<IPlayFabTicketService, PlayFabTicketService>();
+
+// Seed configuration from appsettings / env (Game__Motd, Game__RequiredVersion,
+// ...) unless a saved snapshot already holds an admin-set configuration.
+var gameSection = builder.Configuration.GetSection("Game");
+if (gameSection.Exists() && !store.ConfigLoadedFromSnapshot)
+{
+    var seeded = gameSection.Get<SisterShip.Shared.GameConfigurationDto>();
+    if (seeded != null) store.SetConfig(seeded);
+}
+
+var adminKey = builder.Configuration["Admin:Key"] ?? string.Empty;
 
 // Typed HttpClient supplies both the service and its HttpClient dependency.
 builder.Services.AddHttpClient<IMetaAttestationService, MetaAttestationService>();
@@ -116,15 +135,36 @@ app.UseRateLimiter();
 app.UseCors();
 
 app.MapHealthChecks("/healthz");
-app.MapV1(app.Services.GetRequiredService<IStore>(),
+app.MapV1(store,
           app.Services.GetRequiredService<IMetaAttestationService>(),
-          metaOptions);
+          metaOptions,
+          app.Services.GetRequiredService<IPlayFabTicketService>(),
+          isProduction,
+          adminKey);
 
-// Prune stale room entries so the directory does not advertise dead rooms.
-var store = app.Services.GetRequiredService<IStore>();
-var timer = new Timer(_ => store.PruneStaleRooms(), null, TimeSpan.FromMinutes(1), TimeSpan.FromMinutes(1));
+if (isProduction && (string.IsNullOrWhiteSpace(playFabOptions.TitleId) || string.IsNullOrWhiteSpace(playFabOptions.SecretKey)))
+{
+    log.LogCritical("PlayFab:TitleId / PlayFab:SecretKey are not set. Registration will refuse every player " +
+                    "until they are (device-ID registration is development-only).");
+}
+if (!store.PersistenceEnabled)
+{
+    log.LogWarning("Storage:Path is not set: players, restrictions and config are lost on every restart.");
+}
 
-app.Lifetime.ApplicationStopping.Register(() => timer.Dispose());
+// Housekeeping: drop expired sessions/challenges and stale rooms, and save the
+// snapshot if anything changed.
+var timer = new Timer(_ =>
+{
+    store.Prune();
+    store.SaveIfDirty();
+}, null, TimeSpan.FromMinutes(1), TimeSpan.FromMinutes(1));
+
+app.Lifetime.ApplicationStopping.Register(() =>
+{
+    timer.Dispose();
+    store.SaveIfDirty();
+});
 
 log.LogInformation("SisterShip listening. Attestation enabled={Enabled}, required={Required}, configured={Configured}",
     metaOptions.Enabled, metaOptions.Required, metaOptions.AppId.Length > 0 && metaOptions.AppSecret.Length > 0);

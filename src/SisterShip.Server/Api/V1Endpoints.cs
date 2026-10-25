@@ -18,7 +18,7 @@ namespace SisterShip.Server.Api
     public static class V1Endpoints
     {
         public static void MapV1(this IEndpointRouteBuilder app, IStore store, IMetaAttestationService meta,
-            MetaOptions metaOptions)
+            MetaOptions metaOptions, IPlayFabTicketService playFab, bool isProduction, string adminKey)
         {
             // When attestation is required, gameplay endpoints refuse a session
             // that has not passed it. The client-side IsAttestationVerified flag
@@ -37,23 +37,58 @@ namespace SisterShip.Server.Api
                 sessions = store.SessionCount(),
                 rooms = store.RoomCount(),
                 attestationConfigured = meta.IsConfigured,
+                playFabConfigured = playFab.IsConfigured,
+                persistence = store.PersistenceEnabled,
                 utc = DateTimeOffset.UtcNow
             }));
 
             // ---- session ----
             v1.MapPost("/session/register", async (HttpContext ctx, RegisterRequest req) =>
             {
-                if (req == null || string.IsNullOrWhiteSpace(req.DeviceId))
+                if (req == null)
                 {
-                    return Bad("DEVICE_ID_REQUIRED", "A stable device identifier is required.");
+                    return Bad("BAD_REQUEST", "A request body is required.");
                 }
 
-                if (req.DeviceId.Length > 200)
+                // Identity. A device ID is not a secret, so it is no longer enough
+                // to register as a player: the caller must present a PlayFab
+                // session ticket, and the account is whoever PlayFab says owns it.
+                string loginKey;
+                string playFabId = null;
+                if (playFab.IsConfigured)
                 {
-                    return Bad("DEVICE_ID_TOO_LONG", "deviceId exceeds 200 characters.");
+                    playFabId = await playFab.AuthenticateAsync(req.PlayFabSessionTicket, ctx.RequestAborted);
+                    if (playFabId == null)
+                    {
+                        return Unauthorized("A valid PlayFab session ticket is required.");
+                    }
+                    loginKey = "pf:" + playFabId;
+                }
+                else if (isProduction)
+                {
+                    return Results.Json(new ApiResult
+                    {
+                        Success = false,
+                        Error = "Registration is unavailable: PlayFab is not configured on the server.",
+                        ErrorCode = "SERVER_NOT_CONFIGURED"
+                    }, statusCode: StatusCodes.Status503ServiceUnavailable);
+                }
+                else
+                {
+                    // Development only: device-ID registration for local testing.
+                    if (string.IsNullOrWhiteSpace(req.DeviceId))
+                    {
+                        return Bad("DEVICE_ID_REQUIRED", "A stable device identifier is required.");
+                    }
+                    if (req.DeviceId.Length > 200)
+                    {
+                        return Bad("DEVICE_ID_TOO_LONG", "deviceId exceeds 200 characters.");
+                    }
+                    loginKey = "dev:" + req.DeviceId;
                 }
 
-                var player = store.GetOrCreatePlayer(req.DeviceId, req.DisplayName, req.ClientVersion);
+                var player = store.GetOrCreatePlayer(loginKey, req.DisplayName, req.ClientVersion);
+                if (playFabId != null) player.PlayFabId = playFabId;
                 var session = store.CreateSession(player.PlayerId, TimeSpan.FromHours(12));
 
                 return Results.Ok(new PlayerProfileDto
@@ -167,6 +202,96 @@ namespace SisterShip.Server.Api
                 return Results.Ok(new RoomListDto { Success = true, Rooms = list });
             });
 
+            // Advertise (or refresh) the caller's room. Called by the Photon master
+            // client every ~30s; entries not refreshed for 5 minutes disappear.
+            v1.MapPost("/rooms", async (HttpContext ctx, RoomUpsertRequest req) =>
+            {
+                var player = await Auth.AuthenticateAsync(ctx, store);
+                if (player == null)
+                {
+                    return Unauthorized("A valid session token is required.");
+                }
+                if (player.IsRestricted)
+                {
+                    return Bad("RESTRICTED", "Account is restricted.");
+                }
+                if (attestationRequired && !store.IsSessionAttested(Auth.TokenFrom(ctx)))
+                {
+                    return NotAttested();
+                }
+                if (req == null || string.IsNullOrWhiteSpace(req.RoomId) || req.RoomId.Length > 64)
+                {
+                    return Bad("BAD_ROOM", "roomId is required (max 64 characters).");
+                }
+
+                int cap = Math.Max(1, store.GetConfig().MaxPlayersPerRoom);
+                req.MaxPlayers = Math.Max(1, Math.Min(cap, req.MaxPlayers <= 0 ? cap : req.MaxPlayers));
+                req.CurrentPlayers = Math.Max(0, Math.Min(req.MaxPlayers, req.CurrentPlayers));
+                req.RoomName = Clip(req.RoomName, 64);
+                req.MapName = Clip(req.MapName, 64);
+                req.PhotonRoomName = Clip(req.PhotonRoomName, 64);
+
+                if (store.UpsertRoom(req, player.PlayerId, out var room) == IStore.UpsertOutcome.NotOwner)
+                {
+                    return Results.Json(new ApiResult
+                    {
+                        Success = false,
+                        Error = "That room is advertised by another player.",
+                        ErrorCode = "NOT_ROOM_OWNER"
+                    }, statusCode: StatusCodes.Status403Forbidden);
+                }
+                return Results.Ok(new ApiResult { Success = true });
+            });
+
+            v1.MapDelete("/rooms/{roomId}", async (HttpContext ctx, string roomId) =>
+            {
+                var player = await Auth.AuthenticateAsync(ctx, store);
+                if (player == null)
+                {
+                    return Unauthorized("A valid session token is required.");
+                }
+                store.RemoveRoom(roomId, player.PlayerId);
+                return Results.Ok(new ApiResult { Success = true });
+            });
+
+            // ---- admin (operator only, X-Admin-Key) ----
+            // Game configuration was previously impossible to set, so MOTD and the
+            // required version were always blank.
+            v1.MapPut("/admin/config", (HttpContext ctx, GameConfigurationDto cfg) =>
+            {
+                if (!IsAdmin(ctx, adminKey))
+                {
+                    return Unauthorized("Admin key required.");
+                }
+                if (cfg == null)
+                {
+                    return Bad("BAD_REQUEST", "A configuration body is required.");
+                }
+                store.SetConfig(cfg);
+                store.SaveIfDirty();
+                return Results.Ok(store.GetConfig());
+            });
+
+            v1.MapPost("/admin/players/{playerId}/restriction", (HttpContext ctx, string playerId, RestrictionRequest req) =>
+            {
+                if (!IsAdmin(ctx, adminKey))
+                {
+                    return Unauthorized("Admin key required.");
+                }
+                if (req == null)
+                {
+                    return Bad("BAD_REQUEST", "A body is required.");
+                }
+                DateTimeOffset? until = req.Hours > 0 ? DateTimeOffset.UtcNow.AddHours(req.Hours) : (DateTimeOffset?)null;
+                if (!store.SetRestriction(playerId, req.Restricted, Clip(req.Reason, 200), until))
+                {
+                    return Results.Json(new ApiResult { Success = false, Error = "Unknown player.", ErrorCode = "NOT_FOUND" },
+                        statusCode: StatusCodes.Status404NotFound);
+                }
+                store.SaveIfDirty();
+                return Results.Ok(new ApiResult { Success = true });
+            });
+
             // ---- moderation (authenticated) ----
             v1.MapGet("/moderation/status", async (HttpContext ctx) =>
             {
@@ -250,6 +375,29 @@ namespace SisterShip.Server.Api
         private static IResult Bad(string code, string message)
             => Results.Json(new ApiResult { Success = false, Error = message, ErrorCode = code },
                             statusCode: StatusCodes.Status400BadRequest);
+
+        private static string Clip(string value, int max)
+            => string.IsNullOrEmpty(value) ? value : (value.Length > max ? value.Substring(0, max) : value);
+
+        /// <summary>Constant-time admin key check. An unset key closes the admin endpoints.</summary>
+        private static bool IsAdmin(HttpContext ctx, string adminKey)
+        {
+            if (string.IsNullOrEmpty(adminKey)) return false;
+            string presented = ctx.Request.Headers["X-Admin-Key"].ToString();
+            if (string.IsNullOrEmpty(presented)) return false;
+            byte[] a = System.Text.Encoding.UTF8.GetBytes(presented);
+            byte[] b = System.Text.Encoding.UTF8.GetBytes(adminKey);
+            return a.Length == b.Length && System.Security.Cryptography.CryptographicOperations.FixedTimeEquals(a, b);
+        }
+
+        public class RestrictionRequest
+        {
+            public bool Restricted { get; set; }
+            public string Reason { get; set; }
+
+            /// <summary>Duration in hours; 0 or less = until lifted.</summary>
+            public double Hours { get; set; }
+        }
 
         private static IResult NotAttested()
             => Results.Json(new ApiResult

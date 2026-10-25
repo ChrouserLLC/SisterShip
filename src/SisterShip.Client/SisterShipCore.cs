@@ -94,10 +94,22 @@ namespace SisterShip.Client
         /// profile through the authenticated endpoint. A reachable server URL
         /// never implies a valid session.
         /// </summary>
+        public Task<PlayerProfileDto> RegisterAsync(
+            string deviceId,
+            string displayName,
+            string clientVersion,
+            CancellationToken cancellationToken = default)
+            => RegisterAsync(deviceId, displayName, clientVersion, null, cancellationToken);
+
+        /// <summary>
+        /// Registers using the player's PlayFab session ticket, which is what a
+        /// production server requires. deviceId is only used by development servers.
+        /// </summary>
         public async Task<PlayerProfileDto> RegisterAsync(
             string deviceId,
             string displayName,
             string clientVersion,
+            string playFabSessionTicket,
             CancellationToken cancellationToken = default)
         {
             SetState(Shared.SisterShipState.Initializing);
@@ -109,7 +121,8 @@ namespace SisterShip.Client
                 {
                     DeviceId = deviceId,
                     DisplayName = displayName,
-                    ClientVersion = clientVersion
+                    ClientVersion = clientVersion,
+                    PlayFabSessionTicket = playFabSessionTicket
                 },
                 cancellationToken).ConfigureAwait(false);
 
@@ -210,6 +223,16 @@ namespace SisterShip.Client
                 "/api/v1/attestation/verify",
                 new AttestationRequest { Nonce = nonce, Token = token },
                 ct);
+
+        /// <summary>Advertises (or refreshes) a room in the directory. Call every ~30s while hosting.</summary>
+        public Task<ApiResult> UpsertRoomAsync(RoomUpsertRequest room, CancellationToken ct = default)
+            => PostAsync<ApiResult>("/api/v1/rooms", room, ct);
+
+        /// <summary>Removes a room this player advertised.</summary>
+        public Task<ApiResult> RemoveRoomAsync(string roomId, CancellationToken ct = default)
+            => SendWithRetryAsync<ApiResult>(
+                () => _transport.SendAsync("DELETE", "/api/v1/rooms/" + Uri.EscapeDataString(roomId ?? string.Empty),
+                    null, _bearerToken, ct), ct);
 
         public void MarkDisconnected(string reason = null)
         {

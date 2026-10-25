@@ -54,6 +54,31 @@ Invoke-RestMethod http://localhost:5199/api/v1/health
 | `Meta:AllowUnevaluatedDevice` | `false` | Accept `device_integrity_state = NotEvaluated` |
 | `Meta:Required` | `false` | `/config` and `/rooms` return 403 `ATTESTATION_REQUIRED` until the session attests. Keep off for App Lab |
 | `Meta:DevBypass` | `false` | **Server refuses to start if true in Production.** |
+| `PlayFab:TitleId` | `""` | Your PlayFab title (`18175B`). **Required in Production** |
+| `PlayFab:SecretKey` | `""` | PlayFab server secret key. **Server only.** Registration checks the player's session ticket with it |
+| `Admin:Key` | `""` | Long random string for `/api/v1/admin/*` (sent as `X-Admin-Key`). Unset = admin endpoints closed |
+| `Storage:Path` | `""` | JSON snapshot file, e.g. `/var/data/sistership.json` on a Render persistent disk. Unset = everything is lost on restart |
+| `Game:Motd`, `Game:RequiredVersion`, `Game:MaxPlayersPerRoom`, `Game:MaintenanceMode`, `Game:MaintenanceMessage` | | Starting game config. `PUT /api/v1/admin/config` changes it at runtime |
+
+On Render, use double underscores in env var names: `PlayFab__TitleId`,
+`PlayFab__SecretKey`, `Admin__Key`, `Storage__Path`, `Game__Motd`.
+
+**Identity.** In Production a player registers with their PlayFab session
+ticket; the server asks PlayFab who owns it. Device-ID registration only works
+on a non-Production server (local testing), because a device ID is not a secret.
+
+**Admin endpoints**
+
+```bash
+# Set the game config (MOTD, required version, ...)
+curl -X PUT https://<host>/api/v1/admin/config -H "X-Admin-Key: <key>" \
+     -H "Content-Type: application/json" \
+     -d '{"motd":"Welcome!","requiredVersion":"Superior187","maxPlayersPerRoom":10}'
+
+# Restrict a player for 24 hours (hours: 0 = until lifted; restricted:false lifts it)
+curl -X POST https://<host>/api/v1/admin/players/<playerId>/restriction -H "X-Admin-Key: <key>" \
+     -H "Content-Type: application/json" -d '{"restricted":true,"reason":"cheating","hours":24}'
+```
 
 ---
 
@@ -172,8 +197,8 @@ Enable in the settings asset. Flow:
 ```powershell
 cd C:\Projects\SisterShip
 dotnet build src\SisterShip.Client -c Release -o build\unity
-copy build\unity\SisterShip.Client.dll "C:\Projects\SuperiorTag\Assets\SisterShip\Plugins\" -Force
-copy build\unity\SisterShip.Shared.dll "C:\Projects\SuperiorTag\Assets\SisterShip\Plugins\" -Force
+copy build\unity\SisterShip.Client.dll "C:\Projects\SuperiorTagRebornRemake\SuperiorTagRebornRemake\Assets\Scripts\SisterShip\Plugins\" -Force
+copy build\unity\SisterShip.Shared.dll "C:\Projects\SuperiorTagRebornRemake\SuperiorTagRebornRemake\Assets\Scripts\SisterShip\Plugins\" -Force
 ```
 
 Targets `netstandard2.1`, which Unity 2022.3 supports. `Newtonsoft.Json` is
@@ -229,9 +254,10 @@ Verified live over HTTP against the running server:
 
 ### Known gaps
 
-- **Storage is in-memory.** Restarting the server clears players, sessions and
-  rooms. `IStore` is a single interface — swap in EF Core/Postgres without
-  touching the API. Not safe for multiple replicas yet.
+- **Storage is in-memory with an optional JSON snapshot** (`Storage:Path`).
+  Players, restrictions and config are saved; sessions, challenges and rooms are
+  not, and clients re-register automatically after a restart. Not safe for
+  multiple replicas.
 - **No database migrations**, because there is no database yet.
 - **Display names are stored verbatim.** That is not a server-side XSS (no HTML
   is rendered), but **your Unity UI must escape them** before rendering.

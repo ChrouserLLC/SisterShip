@@ -1,21 +1,32 @@
 using System;
 using System.Collections.Concurrent;
 using System.Collections.Generic;
+using System.IO;
 using System.Linq;
+using Newtonsoft.Json;
 using SisterShip.Shared;
 
 namespace SisterShip.Server.Data
 {
     /// <summary>
-    /// In-memory persistence. Deliberately simple and swappable: swap this for
-    /// EF Core / SQLite / Postgres without touching the API surface.
+    /// In-memory store with optional snapshot persistence.
     ///
-    /// NOTE: in-memory storage does not survive a restart and is not shared
-    /// across replicas. See README for the Postgres migration path.
+    /// Players, their moderation state and the game configuration are written to
+    /// a JSON snapshot when Storage:Path is set, so a restart (Render restarts the
+    /// service on every deploy) no longer forgets every player and restriction.
+    /// Sessions, challenges and rooms are deliberately NOT persisted: they are
+    /// short-lived, and clients simply register again after a restart.
+    ///
+    /// Not shared across replicas. Run one instance, or move to a database.
     /// </summary>
     public class IStore
     {
+        // Players are keyed by their login identity ("pf:<PlayFabId>", or
+        // "dev:<deviceId>" in development), with a second index by PlayerId so
+        // looking a player up from a session is O(1) instead of a full scan.
         private readonly ConcurrentDictionary<string, PlayerRecord> _players
+            = new ConcurrentDictionary<string, PlayerRecord>();
+        private readonly ConcurrentDictionary<string, PlayerRecord> _playersById
             = new ConcurrentDictionary<string, PlayerRecord>();
         private readonly ConcurrentDictionary<string, SessionRecord> _sessions
             = new ConcurrentDictionary<string, SessionRecord>();
@@ -23,36 +34,108 @@ namespace SisterShip.Server.Data
             = new ConcurrentDictionary<string, RoomRecord>();
         private readonly ConcurrentDictionary<string, ChallengeRecord> _challenges
             = new ConcurrentDictionary<string, ChallengeRecord>();
-        private readonly ConcurrentDictionary<string, GameConfigurationDto> _config
-            = new ConcurrentDictionary<string, GameConfigurationDto>();
+
+        private readonly object _configGate = new object();
+        private GameConfigurationDto _config = new GameConfigurationDto
+        {
+            Success = true,
+            Motd = string.Empty,
+            RequiredVersion = string.Empty,
+            MaxPlayersPerRoom = 10,
+            MaintenanceMode = false,
+            MaintenanceMessage = string.Empty
+        };
 
         private readonly object _nonceGate = new object();
-        private long _nonceCounter;
+        private readonly object _saveGate = new object();
+        private readonly string _snapshotPath;
+        private volatile bool _dirty;
 
-        public PlayerRecord GetOrCreatePlayer(string deviceId, string displayName, string clientVersion)
+        /// <summary>Hard cap on sessions per player, so re-registering cannot grow memory without bound.</summary>
+        private const int MaxSessionsPerPlayer = 5;
+
+        public IStore() : this(null) { }
+
+        public IStore(string snapshotPath)
         {
-            if (string.IsNullOrWhiteSpace(deviceId))
+            _snapshotPath = string.IsNullOrWhiteSpace(snapshotPath) ? null : snapshotPath;
+            Load();
+        }
+
+        public bool PersistenceEnabled => _snapshotPath != null;
+
+        // ---- Players ----
+
+        public PlayerRecord GetOrCreatePlayer(string loginKey, string displayName, string clientVersion)
+        {
+            if (string.IsNullOrWhiteSpace(loginKey))
             {
-                deviceId = Guid.NewGuid().ToString("N");
+                throw new ArgumentException("A login key is required.", nameof(loginKey));
             }
 
-            return _players.GetOrAdd(deviceId, id => new PlayerRecord
+            bool created = false;
+            var player = _players.GetOrAdd(loginKey, key =>
             {
-                DeviceId = id,
-                PlayerId = "p_" + Guid.NewGuid().ToString("N").Substring(0, 16),
-                DisplayName = SanitizeName(displayName, id),
-                ClientVersion = clientVersion ?? string.Empty,
-                CreatedUtc = DateTimeOffset.UtcNow
+                created = true;
+                return new PlayerRecord
+                {
+                    DeviceId = key,
+                    PlayerId = "p_" + Guid.NewGuid().ToString("N").Substring(0, 16),
+                    DisplayName = SanitizeName(displayName, key),
+                    ClientVersion = clientVersion ?? string.Empty,
+                    CreatedUtc = DateTimeOffset.UtcNow
+                };
             });
+            _playersById[player.PlayerId] = player;
+
+            if (!created)
+            {
+                // Keep the latest name/version the player reported.
+                string name = SanitizeName(displayName, null);
+                if (!string.IsNullOrEmpty(name)) player.DisplayName = name;
+                if (!string.IsNullOrEmpty(clientVersion)) player.ClientVersion = clientVersion;
+            }
+            ExpireRestriction(player);
+            _dirty = true;
+            return player;
         }
 
         public PlayerRecord GetPlayer(string playerId)
-            => _players.Values.FirstOrDefault(p => p.PlayerId == playerId);
+        {
+            if (string.IsNullOrEmpty(playerId) || !_playersById.TryGetValue(playerId, out var p)) return null;
+            ExpireRestriction(p);
+            return p;
+        }
 
-        public PlayerRecord GetPlayerByDevice(string deviceId)
-            => _players.TryGetValue(deviceId, out var p) ? p : null;
+        public PlayerRecord GetPlayerByDevice(string loginKey)
+            => _players.TryGetValue(loginKey, out var p) ? p : null;
 
         public IEnumerable<PlayerRecord> AllPlayers() => _players.Values;
+
+        /// <summary>Sets or clears a restriction. Persisted.</summary>
+        public bool SetRestriction(string playerId, bool restricted, string reason, DateTimeOffset? expiresUtc)
+        {
+            var p = GetPlayer(playerId);
+            if (p == null) return false;
+            p.IsRestricted = restricted;
+            p.RestrictionReason = restricted ? (reason ?? "Restricted") : null;
+            p.RestrictionExpiresUtc = restricted ? expiresUtc : null;
+            _dirty = true;
+            return true;
+        }
+
+        private void ExpireRestriction(PlayerRecord p)
+        {
+            if (p.IsRestricted && p.RestrictionExpiresUtc.HasValue && p.RestrictionExpiresUtc.Value < DateTimeOffset.UtcNow)
+            {
+                p.IsRestricted = false;
+                p.RestrictionReason = null;
+                p.RestrictionExpiresUtc = null;
+                _dirty = true;
+            }
+        }
+
+        // ---- Sessions ----
 
         public SessionRecord CreateSession(string playerId, TimeSpan lifetime)
         {
@@ -64,6 +147,13 @@ namespace SisterShip.Server.Data
                 ExpiresUtc = DateTimeOffset.UtcNow.Add(lifetime)
             };
             _sessions[session.Token] = session;
+
+            // Each launch registers again. Keep only the newest few sessions per
+            // player so repeated registering cannot grow memory forever.
+            var mine = _sessions.Values.Where(s => s.PlayerId == playerId)
+                .OrderByDescending(s => s.IssuedUtc).Skip(MaxSessionsPerPlayer).ToList();
+            foreach (var old in mine) _sessions.TryRemove(old.Token, out _);
+
             return session;
         }
 
@@ -99,20 +189,54 @@ namespace SisterShip.Server.Data
         public bool IsSessionAttested(string token)
             => GetSession(token)?.AttestedUtc != null;
 
-        public RoomRecord UpsertRoom(RoomUpsertRequest req)
+        // ---- Rooms ----
+
+        public enum UpsertOutcome { Ok, NotOwner }
+
+        /// <summary>
+        /// Adds or refreshes a room entry owned by <paramref name="ownerPlayerId"/>.
+        /// A live entry can only be refreshed by the player who created it, and a
+        /// player can only advertise one room at a time.
+        /// </summary>
+        public UpsertOutcome UpsertRoom(RoomUpsertRequest req, string ownerPlayerId, out RoomRecord room)
         {
-            var room = _rooms.GetOrAdd(req.RoomId, _ => new RoomRecord { RoomId = req.RoomId, CreatedUtc = DateTimeOffset.UtcNow });
-            room.RoomName = req.RoomName ?? room.RoomName;
-            room.CurrentPlayers = req.CurrentPlayers;
-            room.MaxPlayers = req.MaxPlayers;
-            room.IsPublic = req.IsPublic;
-            room.MapName = req.MapName ?? string.Empty;
-            room.PhotonRoomName = req.PhotonRoomName ?? string.Empty;
-            room.UpdatedUtc = DateTimeOffset.UtcNow;
-            return room;
+            var cutoff = DateTimeOffset.UtcNow.AddMinutes(-5);
+            room = null;
+
+            if (_rooms.TryGetValue(req.RoomId, out var existing) &&
+                existing.OwnerPlayerId != ownerPlayerId && existing.UpdatedUtc > cutoff)
+            {
+                return UpsertOutcome.NotOwner;
+            }
+
+            foreach (var kv in _rooms.Where(kv => kv.Value.OwnerPlayerId == ownerPlayerId && kv.Key != req.RoomId).ToList())
+            {
+                _rooms.TryRemove(kv.Key, out _);
+            }
+
+            var record = new RoomRecord { RoomId = req.RoomId, CreatedUtc = DateTimeOffset.UtcNow };
+            if (existing != null && existing.OwnerPlayerId == ownerPlayerId) record.CreatedUtc = existing.CreatedUtc;
+            record.OwnerPlayerId = ownerPlayerId;
+            record.RoomName = req.RoomName ?? req.RoomId;
+            record.CurrentPlayers = req.CurrentPlayers;
+            record.MaxPlayers = req.MaxPlayers;
+            record.IsPublic = req.IsPublic;
+            record.MapName = req.MapName ?? string.Empty;
+            record.PhotonRoomName = req.PhotonRoomName ?? string.Empty;
+            record.UpdatedUtc = DateTimeOffset.UtcNow;
+            _rooms[req.RoomId] = record;
+            room = record;
+            return UpsertOutcome.Ok;
         }
 
-        public void RemoveRoom(string roomId) => _rooms.TryRemove(roomId, out _);
+        public bool RemoveRoom(string roomId, string ownerPlayerId)
+        {
+            if (_rooms.TryGetValue(roomId, out var r) && r.OwnerPlayerId == ownerPlayerId)
+            {
+                return _rooms.TryRemove(roomId, out _);
+            }
+            return false;
+        }
 
         public IEnumerable<RoomRecord> PublicRooms()
             => _rooms.Values
@@ -127,6 +251,25 @@ namespace SisterShip.Server.Data
             {
                 _rooms.TryRemove(kv.Key, out _);
             }
+        }
+
+        /// <summary>
+        /// Periodic housekeeping: drops expired sessions, expired challenges and
+        /// stale rooms. Previously only rooms were pruned, so sessions and unused
+        /// challenges accumulated for as long as the process ran.
+        /// </summary>
+        public void Prune()
+        {
+            var now = DateTimeOffset.UtcNow;
+            foreach (var kv in _sessions.Where(kv => kv.Value.ExpiresUtc < now).ToList())
+            {
+                _sessions.TryRemove(kv.Key, out _);
+            }
+            foreach (var kv in _challenges.Where(kv => kv.Value.ExpiresUtc < now).ToList())
+            {
+                _challenges.TryRemove(kv.Key, out _);
+            }
+            PruneStaleRooms();
         }
 
         public int RoomCount() => _rooms.Count;
@@ -184,17 +327,108 @@ namespace SisterShip.Server.Data
 
         public GameConfigurationDto GetConfig()
         {
-            return _config.GetOrAdd("default", _ => new GameConfigurationDto
+            lock (_configGate)
             {
-                Success = true,
-                Motd = string.Empty,
-                RequiredVersion = string.Empty,
-                MaxPlayersPerRoom = 10,
-                MaintenanceMode = false
-            });
+                return new GameConfigurationDto
+                {
+                    Success = true,
+                    Motd = _config.Motd ?? string.Empty,
+                    RequiredVersion = _config.RequiredVersion ?? string.Empty,
+                    MaxPlayersPerRoom = _config.MaxPlayersPerRoom,
+                    MaintenanceMode = _config.MaintenanceMode,
+                    MaintenanceMessage = _config.MaintenanceMessage ?? string.Empty
+                };
+            }
         }
 
-        public void SetConfig(GameConfigurationDto cfg) => _config["default"] = cfg;
+        public void SetConfig(GameConfigurationDto cfg)
+        {
+            if (cfg == null) return;
+            lock (_configGate)
+            {
+                _config = new GameConfigurationDto
+                {
+                    Success = true,
+                    Motd = cfg.Motd ?? string.Empty,
+                    RequiredVersion = cfg.RequiredVersion ?? string.Empty,
+                    MaxPlayersPerRoom = Math.Max(1, Math.Min(64, cfg.MaxPlayersPerRoom <= 0 ? 10 : cfg.MaxPlayersPerRoom)),
+                    MaintenanceMode = cfg.MaintenanceMode,
+                    MaintenanceMessage = cfg.MaintenanceMessage ?? string.Empty
+                };
+            }
+            _dirty = true;
+        }
+
+        // ---- Persistence ----
+
+        private class Snapshot
+        {
+            public Dictionary<string, PlayerRecord> Players { get; set; } = new Dictionary<string, PlayerRecord>();
+            public GameConfigurationDto Config { get; set; }
+            public bool ConfigSet { get; set; }
+        }
+
+        private bool _configLoadedFromSnapshot;
+
+        /// <summary>True when the configuration came from a saved snapshot (so startup defaults must not override it).</summary>
+        public bool ConfigLoadedFromSnapshot => _configLoadedFromSnapshot;
+
+        private void Load()
+        {
+            if (_snapshotPath == null || !File.Exists(_snapshotPath)) return;
+            try
+            {
+                var snap = JsonConvert.DeserializeObject<Snapshot>(File.ReadAllText(_snapshotPath));
+                if (snap == null) return;
+                foreach (var kv in snap.Players ?? new Dictionary<string, PlayerRecord>())
+                {
+                    if (kv.Value == null || string.IsNullOrEmpty(kv.Value.PlayerId)) continue;
+                    _players[kv.Key] = kv.Value;
+                    _playersById[kv.Value.PlayerId] = kv.Value;
+                }
+                if (snap.ConfigSet && snap.Config != null)
+                {
+                    SetConfig(snap.Config);
+                    _configLoadedFromSnapshot = true;
+                }
+                _dirty = false;
+            }
+            catch (Exception)
+            {
+                // A corrupt snapshot must not stop the server starting. It is kept
+                // on disk (renamed) so it can be inspected.
+                try { File.Move(_snapshotPath, _snapshotPath + ".corrupt-" + DateTime.UtcNow.Ticks); } catch { }
+            }
+        }
+
+        /// <summary>Writes the snapshot if anything changed. Safe to call often.</summary>
+        public void SaveIfDirty()
+        {
+            if (_snapshotPath == null || !_dirty) return;
+            lock (_saveGate)
+            {
+                if (!_dirty) return;
+                _dirty = false;
+                try
+                {
+                    var snap = new Snapshot
+                    {
+                        Players = _players.ToDictionary(kv => kv.Key, kv => kv.Value),
+                        Config = GetConfig(),
+                        ConfigSet = true
+                    };
+                    string dir = Path.GetDirectoryName(Path.GetFullPath(_snapshotPath));
+                    if (!string.IsNullOrEmpty(dir)) Directory.CreateDirectory(dir);
+                    string tmp = _snapshotPath + ".tmp";
+                    File.WriteAllText(tmp, JsonConvert.SerializeObject(snap));
+                    File.Move(tmp, _snapshotPath, true);
+                }
+                catch (Exception)
+                {
+                    _dirty = true; // try again next time
+                }
+            }
+        }
 
         private static string NewToken()
         {
@@ -207,7 +441,9 @@ namespace SisterShip.Server.Data
         {
             if (string.IsNullOrWhiteSpace(name))
             {
-                return "Player_" + fallbackId.Substring(0, Math.Min(6, fallbackId.Length));
+                if (fallbackId == null) return null;
+                // Never derive a visible name from the login key itself.
+                return "Player_" + Guid.NewGuid().ToString("N").Substring(0, 6);
             }
 
             name = name.Trim();
@@ -223,8 +459,10 @@ namespace SisterShip.Server.Data
 
     public class PlayerRecord
     {
+        /// <summary>The login key this record is stored under ("pf:..." or "dev:..."). Never sent to clients.</summary>
         public string DeviceId { get; set; }
         public string PlayerId { get; set; }
+        public string PlayFabId { get; set; }
         public string DisplayName { get; set; }
         public string ClientVersion { get; set; }
         public DateTimeOffset CreatedUtc { get; set; }
@@ -248,6 +486,7 @@ namespace SisterShip.Server.Data
     public class RoomRecord
     {
         public string RoomId { get; set; }
+        public string OwnerPlayerId { get; set; }
         public string RoomName { get; set; }
         public int CurrentPlayers { get; set; }
         public int MaxPlayers { get; set; }

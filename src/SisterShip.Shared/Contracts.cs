@@ -92,9 +92,16 @@ namespace SisterShip.Shared
 
     public class RegisterRequest
     {
+        /// <summary>Only used by development servers. Production identifies players by PlayFabSessionTicket.</summary>
         public string DeviceId { get; set; }
         public string DisplayName { get; set; }
         public string ClientVersion { get; set; }
+
+        /// <summary>
+        /// The player's PlayFab session ticket. The server asks PlayFab who owns it;
+        /// that is the identity the account is keyed on.
+        /// </summary>
+        public string PlayFabSessionTicket { get; set; }
     }
 
     public class AttestationRequest
