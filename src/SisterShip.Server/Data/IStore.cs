@@ -83,6 +83,22 @@ namespace SisterShip.Server.Data
 
         public void RevokeSession(string token) => _sessions.TryRemove(token, out _);
 
+        /// <summary>
+        /// Records that this session passed Meta attestation. Attestation proves
+        /// something about the device and build that made THIS session, so it is
+        /// stored per session, not per player: a new session must attest again.
+        /// </summary>
+        public void MarkSessionAttested(string token)
+        {
+            if (!string.IsNullOrEmpty(token) && _sessions.TryGetValue(token, out var s))
+            {
+                s.AttestedUtc = DateTimeOffset.UtcNow;
+            }
+        }
+
+        public bool IsSessionAttested(string token)
+            => GetSession(token)?.AttestedUtc != null;
+
         public RoomRecord UpsertRoom(RoomUpsertRequest req)
         {
             var room = _rooms.GetOrAdd(req.RoomId, _ => new RoomRecord { RoomId = req.RoomId, CreatedUtc = DateTimeOffset.UtcNow });
@@ -224,6 +240,9 @@ namespace SisterShip.Server.Data
         public string PlayerId { get; set; }
         public DateTimeOffset IssuedUtc { get; set; }
         public DateTimeOffset ExpiresUtc { get; set; }
+
+        /// <summary>When this session passed attestation, or null if it has not.</summary>
+        public DateTimeOffset? AttestedUtc { get; set; }
     }
 
     public class RoomRecord

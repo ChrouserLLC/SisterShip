@@ -50,7 +50,9 @@ Invoke-RestMethod http://localhost:5199/api/v1/health
 | `Meta:AppId` | `""` | From Meta dashboard |
 | `Meta:AppSecret` | `""` | **Server only. Never in Unity.** |
 | `Meta:ExpectedPackageId` | `""` | Your Android package name |
-| `Meta:ExpectedCertSha256` | `""` | From `apksigner verify --print-certs` |
+| `Meta:ExpectedCertSha256` | `""` | From `apksigner verify --print-certs`. Comma-separate several; any match passes |
+| `Meta:AllowUnevaluatedDevice` | `false` | Accept `device_integrity_state = NotEvaluated` |
+| `Meta:Required` | `false` | `/config` and `/rooms` return 403 `ATTESTATION_REQUIRED` until the session attests. Keep off for App Lab |
 | `Meta:DevBypass` | `false` | **Server refuses to start if true in Production.** |
 
 ---

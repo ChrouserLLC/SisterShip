@@ -17,8 +17,14 @@ namespace SisterShip.Server.Api
     /// </summary>
     public static class V1Endpoints
     {
-        public static void MapV1(this IEndpointRouteBuilder app, IStore store, IMetaAttestationService meta)
+        public static void MapV1(this IEndpointRouteBuilder app, IStore store, IMetaAttestationService meta,
+            MetaOptions metaOptions)
         {
+            // When attestation is required, gameplay endpoints refuse a session
+            // that has not passed it. The client-side IsAttestationVerified flag
+            // is never trusted; only what this server recorded counts.
+            bool attestationRequired = metaOptions != null && metaOptions.Enabled && metaOptions.Required;
+
             var v1 = app.MapGroup("/api/v1");
 
             // ---- health (unauthenticated) ----
@@ -94,6 +100,11 @@ namespace SisterShip.Server.Api
                     return Unauthorized("A valid session token is required.");
                 }
 
+                if (attestationRequired && !store.IsSessionAttested(Auth.TokenFrom(ctx)))
+                {
+                    return NotAttested();
+                }
+
                 var cfg = store.GetConfig();
 
                 // A moderated player must not receive playable configuration.
@@ -132,6 +143,11 @@ namespace SisterShip.Server.Api
                 if (player.IsRestricted)
                 {
                     return Bad("RESTRICTED", "Account is restricted.");
+                }
+
+                if (attestationRequired && !store.IsSessionAttested(Auth.TokenFrom(ctx)))
+                {
+                    return NotAttested();
                 }
 
                 var list = store.PublicRooms()
@@ -214,7 +230,13 @@ namespace SisterShip.Server.Api
                     });
                 }
 
-                var result = await meta.VerifyAsync(req.Token, ctx.RequestAborted);
+                // The token must carry the exact nonce we issued and just consumed.
+                var result = await meta.VerifyAsync(req.Token, challenge.Nonce, ctx.RequestAborted);
+
+                if (result.Verdict == "VERIFIED")
+                {
+                    store.MarkSessionAttested(Auth.TokenFrom(ctx));
+                }
 
                 return Results.Ok(new AttestationVerifyResponseDto
                 {
@@ -228,6 +250,15 @@ namespace SisterShip.Server.Api
         private static IResult Bad(string code, string message)
             => Results.Json(new ApiResult { Success = false, Error = message, ErrorCode = code },
                             statusCode: StatusCodes.Status400BadRequest);
+
+        private static IResult NotAttested()
+            => Results.Json(new ApiResult
+                            {
+                                Success = false,
+                                Error = "This session has not passed device attestation.",
+                                ErrorCode = "ATTESTATION_REQUIRED"
+                            },
+                            statusCode: StatusCodes.Status403Forbidden);
 
         private static IResult Unauthorized(string message)
             => Results.Json(new ApiResult { Success = false, Error = message, ErrorCode = "UNAUTHORIZED" },
