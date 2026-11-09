@@ -1,4 +1,5 @@
 using System;
+using System.IO;
 using System.Threading.Tasks;
 using Microsoft.AspNetCore.Builder;
 using Microsoft.AspNetCore.Http;
@@ -39,9 +40,26 @@ builder.WebHost.ConfigureKestrel(options =>
 var metaOptions = builder.Configuration.GetSection("Meta").Get<MetaOptions>() ?? new MetaOptions();
 builder.Services.AddSingleton(metaOptions);
 
-// Optional snapshot file so players, restrictions and config survive restarts.
-// On Render, attach a persistent disk and set Storage__Path=/var/data/sistership.json.
+// Snapshot file so players, restrictions and config survive a restart.
+//
+// Configure Storage__Path (e.g. /var/data/sistership.json on a mounted Render
+// disk) for a guarantee across redeploys. When it is NOT set we default to a
+// file next to the app instead of silently disabling persistence: an
+// ephemeral container filesystem loses that file on redeploy, but it survives
+// every ordinary restart (crash, idle recycle, rolling restart) - which is the
+// case that used to wipe staff restrictions. Storage__Enabled=false restores
+// the old memory-only behaviour explicitly.
 var storagePath = builder.Configuration["Storage:Path"];
+bool storageEnabled = !string.Equals(
+    builder.Configuration["Storage:Enabled"], "false", StringComparison.OrdinalIgnoreCase);
+if (!storageEnabled)
+{
+    storagePath = null;
+}
+else if (string.IsNullOrWhiteSpace(storagePath))
+{
+    storagePath = Path.Combine(AppContext.BaseDirectory, "data", "sistership.json");
+}
 var store = new IStore(storagePath);
 builder.Services.AddSingleton(store);
 
@@ -77,8 +95,23 @@ builder.Services.Configure<ForwardedHeadersOptions>(options =>
     options.KnownProxies.Clear();
 });
 
+// No browser client is served by this API (the dashboard lives on the Flask
+// backend), so cross-origin access is closed unless an operator opts in with
+// Cors__AllowedOrigins=https://a.example,https://b.example. Unity is unaffected:
+// it does not send an Origin header and CORS never applied to it.
+var allowedOrigins = (builder.Configuration["Cors:AllowedOrigins"] ?? string.Empty)
+    .Split(',', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries);
 builder.Services.AddCors(options => options.AddDefaultPolicy(policy =>
-    policy.AllowAnyOrigin().AllowAnyHeader().AllowAnyMethod()));
+{
+    if (allowedOrigins.Length == 0)
+    {
+        policy.SetIsOriginAllowed(_ => false);
+    }
+    else
+    {
+        policy.WithOrigins(allowedOrigins).AllowAnyHeader().AllowAnyMethod();
+    }
+}));
 builder.Services.AddHealthChecks();
 
 // ---- Rate limiting ----
